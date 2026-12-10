@@ -245,6 +245,8 @@ class OfficialNodeEntry:
     definition_id: str
     en_name: str
     zh_name: str
+    en_norm: str = ""
+    zh_norm: str = ""
     en_words: Tuple[str, ...] = field(default_factory=tuple)
     en_acronym: str = ""
     pinyin_full: Tuple[str, ...] = field(default_factory=tuple)
@@ -301,20 +303,24 @@ class OfficialBilingualDictionary:
             if not zh_name or zh_name == en_name:
                 continue
 
+            en_norm = normalize_key(en_name)
+            zh_norm = normalize_key(zh_name)
             py_full, py_init = text_to_pinyin_keys(zh_name)
             entry = OfficialNodeEntry(
                 graph_type=graph_type,
                 definition_id=def_id,
                 en_name=en_name,
                 zh_name=zh_name,
+                en_norm=en_norm,
+                zh_norm=zh_norm,
                 en_words=tuple(extract_english_words(en_name)),
                 en_acronym=build_acronym(en_name),
                 pinyin_full=tuple(py_full),
                 pinyin_init=tuple(py_init),
             )
             self._entries.append(entry)
-            self._by_en_norm.setdefault(normalize_key(en_name), []).append(entry)
-            self._by_zh_norm.setdefault(normalize_key(zh_name), []).append(entry)
+            self._by_en_norm.setdefault(en_norm, []).append(entry)
+            self._by_zh_norm.setdefault(zh_norm, []).append(entry)
             self._by_def_id[def_id] = entry
 
         logger.info(

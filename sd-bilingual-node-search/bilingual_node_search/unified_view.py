@@ -133,6 +133,36 @@ class UnifiedListModel(QtCore.QAbstractListModel):
 class UnifiedItemDelegate(QtWidgets.QStyledItemDelegate):
     """自适应 ListMode（紧凑行）与 IconMode（库网格缩略图卡片）的原生风格绘制器。"""
 
+    _COLOR_SEL_BG = QtGui.QColor("#333333")
+    _PEN_SEL_BORDER = QtGui.QPen(QtGui.QColor("#1a8dff"), 1)
+    _COLOR_HOVER_BG = QtGui.QColor("#2f2f2f")
+    _COLOR_PRI_SEL = QtGui.QColor("#e8e8e8")
+    _COLOR_PRI_NORMAL = QtGui.QColor("#cccccc")
+    _COLOR_SEC_SEL = QtGui.QColor("#8cb8e8")
+    _COLOR_SEC_NORMAL = QtGui.QColor("#7c94ad")
+
+    def __init__(self, parent: Optional[QtCore.QObject] = None) -> None:
+        super().__init__(parent)
+        # 缓存按主字体与降字号步长派生的副标题字体及度量对象，减少高频重绘分配
+        self._sec_font_cache: Dict[Tuple[str, float, float, float], Tuple[QtGui.QFont, QtGui.QFontMetrics]] = {}
+
+    def _get_secondary_font(
+        self,
+        base_font: QtGui.QFont,
+        delta: float,
+        min_pt: float,
+    ) -> Tuple[QtGui.QFont, QtGui.QFontMetrics]:
+        pt = base_font.pointSizeF()
+        key = (base_font.family(), pt, delta, min_pt)
+        cached = self._sec_font_cache.get(key)
+        if cached is None:
+            sec_font = QtGui.QFont(base_font)
+            if pt > 0:
+                sec_font.setPointSizeF(max(min_pt, pt - delta))
+            cached = (sec_font, QtGui.QFontMetrics(sec_font))
+            self._sec_font_cache[key] = cached
+        return cached
+
     def sizeHint(self, option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex) -> QtCore.QSize:
         widget = option.widget
         if isinstance(widget, QtWidgets.QListView) and widget.viewMode() == QtWidgets.QListView.IconMode:
@@ -175,11 +205,11 @@ class UnifiedItemDelegate(QtWidgets.QStyledItemDelegate):
 
         if is_selected:
             sel_rect = rect.adjusted(1, 1, -2, -1)
-            painter.setBrush(QtGui.QColor("#333333"))
-            painter.setPen(QtGui.QPen(QtGui.QColor("#1a8dff"), 1))
+            painter.setBrush(self._COLOR_SEL_BG)
+            painter.setPen(self._PEN_SEL_BORDER)
             painter.drawRoundedRect(sel_rect, 2, 2)
         elif is_hovered:
-            painter.fillRect(rect, QtGui.QColor("#2f2f2f"))
+            painter.fillRect(rect, self._COLOR_HOVER_BG)
 
         x = rect.left() + 4
         icon = item.icon
@@ -191,16 +221,15 @@ class UnifiedItemDelegate(QtWidgets.QStyledItemDelegate):
         right_limit = rect.right() - 6
         avail_w = max(40, right_limit - x)
 
-        base_font = QtGui.QFont(option.font)
-        painter.setFont(base_font)
-        fm_p = QtGui.QFontMetrics(base_font)
+        painter.setFont(option.font)
+        fm_p = option.fontMetrics
 
         if item.secondary_name:
             max_p_w = min(fm_p.horizontalAdvance(item.native_name), int(avail_w * 0.62))
             p_elided = fm_p.elidedText(item.native_name, QtCore.Qt.ElideRight, max_p_w)
             actual_p_w = fm_p.horizontalAdvance(p_elided)
 
-            painter.setPen(QtGui.QColor("#e8e8e8" if is_selected else "#cccccc"))
+            painter.setPen(self._COLOR_PRI_SEL if is_selected else self._COLOR_PRI_NORMAL)
             painter.drawText(
                 QtCore.QRect(x, rect.top(), actual_p_w + 4, rect.height()),
                 QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
@@ -210,12 +239,10 @@ class UnifiedItemDelegate(QtWidgets.QStyledItemDelegate):
             sec_x = x + actual_p_w + 8
             sec_w = right_limit - sec_x
             if sec_w > 20:
-                sec_font = QtGui.QFont(base_font)
-                sec_font.setPointSizeF(max(8.0, base_font.pointSizeF() - 0.5))
-                fm_s = QtGui.QFontMetrics(sec_font)
+                sec_font, fm_s = self._get_secondary_font(option.font, 0.5, 8.0)
                 painter.setFont(sec_font)
                 s_elided = fm_s.elidedText(item.secondary_name, QtCore.Qt.ElideRight, sec_w)
-                painter.setPen(QtGui.QColor("#8cb8e8" if is_selected else "#7c94ad"))
+                painter.setPen(self._COLOR_SEC_SEL if is_selected else self._COLOR_SEC_NORMAL)
                 painter.drawText(
                     QtCore.QRect(sec_x, rect.top(), sec_w, rect.height()),
                     QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
@@ -223,7 +250,7 @@ class UnifiedItemDelegate(QtWidgets.QStyledItemDelegate):
                 )
         else:
             p_elided = fm_p.elidedText(item.native_name, QtCore.Qt.ElideRight, avail_w)
-            painter.setPen(QtGui.QColor("#e8e8e8" if is_selected else "#cccccc"))
+            painter.setPen(self._COLOR_PRI_SEL if is_selected else self._COLOR_PRI_NORMAL)
             painter.drawText(
                 QtCore.QRect(x, rect.top(), avail_w, rect.height()),
                 QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
@@ -245,11 +272,11 @@ class UnifiedItemDelegate(QtWidgets.QStyledItemDelegate):
         is_hovered = bool(option.state & QtWidgets.QStyle.State_MouseOver)
 
         if is_selected:
-            painter.setBrush(QtGui.QColor("#333333"))
-            painter.setPen(QtGui.QPen(QtGui.QColor("#1a8dff"), 1))
+            painter.setBrush(self._COLOR_SEL_BG)
+            painter.setPen(self._PEN_SEL_BORDER)
             painter.drawRect(rect)
         elif is_hovered:
-            painter.setBrush(QtGui.QColor("#2f2f2f"))
+            painter.setBrush(self._COLOR_HOVER_BG)
             painter.setPen(QtCore.Qt.NoPen)
             painter.drawRect(rect)
 
@@ -271,33 +298,30 @@ class UnifiedItemDelegate(QtWidgets.QStyledItemDelegate):
         text_h = max(14, rect.bottom() - text_top - 1)
         text_rect = QtCore.QRect(rect.left() + 3, text_top, max(16, rect.width() - 6), text_h)
 
-        base_font = QtGui.QFont(option.font)
-        painter.setFont(base_font)
-        fm = QtGui.QFontMetrics(base_font)
+        painter.setFont(option.font)
+        fm = option.fontMetrics
 
         if item.secondary_name and text_h >= fm.height() * 2:
             line_h = fm.height()
             p_txt = fm.elidedText(item.native_name, QtCore.Qt.ElideRight, text_rect.width())
-            painter.setPen(QtGui.QColor("#e8e8e8" if is_selected else "#cccccc"))
+            painter.setPen(self._COLOR_PRI_SEL if is_selected else self._COLOR_PRI_NORMAL)
             painter.drawText(
                 QtCore.QRect(text_rect.left(), text_rect.top(), text_rect.width(), line_h),
                 QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop,
                 p_txt,
             )
 
-            sec_font = QtGui.QFont(base_font)
-            sec_font.setPointSizeF(max(7.5, base_font.pointSizeF() - 1.0))
-            fm_s = QtGui.QFontMetrics(sec_font)
+            sec_font, fm_s = self._get_secondary_font(option.font, 1.0, 7.5)
             painter.setFont(sec_font)
             s_txt = fm_s.elidedText(item.secondary_name, QtCore.Qt.ElideRight, text_rect.width())
-            painter.setPen(QtGui.QColor("#8cb8e8" if is_selected else "#7c94ad"))
+            painter.setPen(self._COLOR_SEC_SEL if is_selected else self._COLOR_SEC_NORMAL)
             painter.drawText(
                 QtCore.QRect(text_rect.left(), text_rect.top() + line_h, text_rect.width(), line_h),
                 QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop,
                 s_txt,
             )
         else:
-            painter.setPen(QtGui.QColor("#e8e8e8" if is_selected else "#cccccc"))
+            painter.setPen(self._COLOR_PRI_SEL if is_selected else self._COLOR_PRI_NORMAL)
             txt = fm.elidedText(item.native_name, QtCore.Qt.ElideRight, text_rect.width())
             flags = QtCore.Qt.AlignHCenter | QtCore.Qt.AlignVCenter
             if text_h >= fm.height() * 2:

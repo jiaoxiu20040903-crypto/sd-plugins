@@ -17,30 +17,27 @@ from __future__ import annotations
 
 import datetime
 import logging
+import traceback
 import weakref
 from collections import deque
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Deque, Dict, List, Optional, Set, Tuple
 
 import shiboken6
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .matcher import BilingualHit, OfficialSnapshotItem, search_cross_language_hits
 from .official_dict import OfficialBilingualDictionary, normalize_key
+from .qt_utils import is_qt_valid as _is_alive
 from .unified_view import UnifiedBilingualListView, UnifiedRowItem
+
+if TYPE_CHECKING:
+    from .library_keywords import LibraryKeywordDictionary
+    from .user_config import PluginUserStore
 
 logger = logging.getLogger("bilingual_node_search")
 
 UNIFIED_VIEW_OBJECT_NAME = "OfficialBilingualUnifiedListView"
-
-
-def _is_alive(obj: Optional[QtCore.QObject]) -> bool:
-    if obj is None:
-        return False
-    try:
-        return bool(shiboken6.isValid(obj))
-    except Exception:
-        return False
 
 
 def _detect_display_column(model: QtCore.QAbstractItemModel, view: QtWidgets.QAbstractItemView) -> int:
@@ -133,6 +130,21 @@ def _extract_icon_from_index(idx: QtCore.QModelIndex) -> QtGui.QIcon:
     return QtGui.QIcon()
 
 
+def _extract_icon_and_url(
+    idx: QtCore.QModelIndex,
+    col0_idx: QtCore.QModelIndex,
+    col: int,
+) -> Tuple[QtGui.QIcon, str]:
+    """统一提取模型项图标与资源 URL，非第 0 列缺失时自动回退第 0 列。"""
+    icon = _extract_icon_from_index(idx)
+    if icon.isNull() and col != 0 and col0_idx.isValid():
+        icon = _extract_icon_from_index(col0_idx)
+    url = _extract_url_from_index(idx)
+    if not url and col != 0 and col0_idx.isValid():
+        url = _extract_url_from_index(col0_idx)
+    return icon, url
+
+
 def _clone_mime_payload(model: QtCore.QAbstractItemModel, idx: QtCore.QModelIndex) -> Dict[str, bytes]:
     """在空搜索快照阶段提取节点完整的 Qt 拖拽 MIME 数据（用于库面板跨语言拖拽入图）。"""
     payload: Dict[str, bytes] = {}
@@ -203,6 +215,8 @@ def _detect_host_kind(widget: QtWidgets.QWidget) -> str:
 
 
 def _create_atomic_node_fallback_via_sd_api(item: OfficialSnapshotItem) -> bool:
+    if item.entry is None:
+        return False
     def_id = item.entry.definition_id
     if not def_id:
         return False
@@ -261,15 +275,25 @@ class ResourceTableController(QtCore.QObject):
 
         self._connected_model: Optional[QtCore.QAbstractItemModel] = None
         self._connected_tree_sel: Optional[QtCore.QItemSelectionModel] = None
+        self._connected_edit_ptrs: Set[int] = set()
+        self._connected_btn_ptr: Optional[int] = None
         self._logged_widget_tree: bool = False
 
         # 按目录路径隔离快照（对库面板尤为重要：保证搜“纹理生成器”时不会漏出“混合”）
         self._snapshots_by_folder: Dict[str, List[OfficialSnapshotItem]] = {}
+        self._popup_graph_hint: Optional[str] = None
+        self._merged_lib_pool_cache: Optional[Tuple[int, int, Optional[str], List[OfficialSnapshotItem]]] = None
         self._known_mime_formats: List[str] = []
         self._current_cross_hits: List[BilingualHit] = []
+        self._last_processed_text: Optional[str] = None
+        self._last_rendered_signature: Optional[Tuple[Tuple[str, str, bool, int], ...]] = None
         self._ime_composing: bool = False
         self._activating: bool = False
         self._cleaned_up: bool = False
+        self._invisible_ticks: int = 0
+        self._logged_first_watch: bool = False
+        self._container_recovered_logged: bool = False
+        self._wired_container_ptrs: Set[int] = set()
 
         self._pending_poll_timer: Optional[QtCore.QTimer] = None
         self._snapshot_timer = QtCore.QTimer(self)
@@ -280,45 +304,132 @@ class ResourceTableController(QtCore.QObject):
         self._merge_timer.setSingleShot(True)
         self._merge_timer.timeout.connect(self._rebuild_unified_list)
 
+        self._popup_watch_timer: Optional[QtCore.QTimer] = None
+        if host_kind == "browser_popup":
+            self._popup_watch_timer = QtCore.QTimer(self)
+            self._popup_watch_timer.setInterval(80)
+            self._popup_watch_timer.timeout.connect(self._sync_from_live_edit_if_needed)
+
+        self._wire_container_lifecycle(container_widget)
+
+    def _wire_container_lifecycle(self, container: QtWidgets.QWidget) -> None:
         try:
-            container_widget.destroyed.connect(self._on_container_destroyed)
-            container_widget.installEventFilter(self)
+            ptr = int(shiboken6.getCppPointer(container)[0])
         except Exception:
-            pass
+            ptr = id(container)
+        if ptr in self._wired_container_ptrs:
+            return
+        self._wired_container_ptrs.add(ptr)
+        try:
+            container.destroyed.connect(self._on_container_destroyed)
+            container.installEventFilter(self)
+        except Exception as exc:
+            self._hook_mgr.log_diag(f"绑定容器生命周期失败 [{self._host_kind}]: {exc}")
+
+    def _get_live_container(self) -> Optional[QtWidgets.QWidget]:
+        """返回存活的宿主容器；若 shiboken6 提前失效旧包装句柄，则从活跃子控件热恢复。"""
+        if self._cleaned_up:
+            return None
+        if _is_alive(self._container):
+            return self._container
+
+        seed: Optional[QtWidgets.QWidget] = None
+        if _is_alive(self._search_edit):
+            seed = self._search_edit
+        elif _is_alive(self._native_view):
+            seed = self._native_view
+        elif _is_alive(self._unified_view):
+            seed = self._unified_view
+        if seed is None:
+            return None
+
+        shelf_cand: Optional[QtWidgets.QWidget] = None
+        rtw_cand: Optional[QtWidgets.QWidget] = None
+        cur: Optional[QtWidgets.QWidget] = seed.parentWidget()
+        while _is_alive(cur):
+            try:
+                cls = cur.metaObject().className()  # type: ignore[union-attr]
+            except Exception:
+                break
+            if "BrowserWidgetShelf" in cls:
+                shelf_cand = cur
+                break
+            if "ResourceTableWidget" in cls and "CustomListView" not in cls:
+                rtw_cand = cur
+            if "Shelf::ComponentWidget" in cls or "MainWindow" in cls:
+                break
+            cur = cur.parentWidget()  # type: ignore[union-attr]
+
+        recovered: Optional[QtWidgets.QWidget] = None
+        if self._host_kind == "browser_popup":
+            if _is_alive(shelf_cand):
+                recovered = shelf_cand
+            elif _is_alive(rtw_cand):
+                recovered = rtw_cand
+        else:
+            if _is_alive(rtw_cand):
+                recovered = rtw_cand
+            elif _is_alive(shelf_cand):
+                recovered = shelf_cand
+
+        if not _is_alive(recovered):
+            fallback = seed.parentWidget()
+            if _is_alive(fallback):
+                recovered = fallback
+        if not _is_alive(recovered):
+            return None
+
+        assert recovered is not None
+        self._container = recovered
+        self._wire_container_lifecycle(recovered)
+        self._hook_mgr.register_controller_alias(recovered, self)
+        if not self._container_recovered_logged:
+            self._container_recovered_logged = True
+            try:
+                rcls = recovered.metaObject().className()
+            except Exception:
+                rcls = type(recovered).__name__
+            self._hook_mgr.log_diag(
+                f"[{self._host_kind}] 原宿主 Python 句柄在 shiboken6 失效，已从活跃子控件热恢复容器: {rcls}"
+            )
+        return self._container
 
     def _on_container_destroyed(self, *_args) -> None:
+        if self._cleaned_up:
+            return
+        self._hook_mgr.log_diag(f"宿主销毁 [{self._host_kind}]，清理控制器")
         self._container = None
         self.cleanup()
         self._hook_mgr.remove_controller(self)
 
     def _log_widget_tree_once(self) -> None:
-        if self._logged_widget_tree or not _is_alive(self._container):
+        container = self._get_live_container()
+        if self._logged_widget_tree or container is None:
             return
         self._logged_widget_tree = True
-        assert self._container is not None
         edits = [
             f"{e.metaObject().className()}({e.objectName()!r}, ph={e.placeholderText()!r})"
-            for e in self._container.findChildren(QtWidgets.QLineEdit)
+            for e in container.findChildren(QtWidgets.QLineEdit)
             if _is_alive(e)
         ]
         views = [
             f"{v.metaObject().className()}({v.objectName()!r}, vis={v.isVisible()}, rows={v.model().rowCount() if v.model() else -1})"
-            for v in self._container.findChildren(QtWidgets.QAbstractItemView)
+            for v in container.findChildren(QtWidgets.QAbstractItemView)
             if _is_alive(v) and v.objectName() != UNIFIED_VIEW_OBJECT_NAME
         ]
         self._hook_mgr.log_diag(
-            f"挂载 [{self._host_kind}] {self._container.metaObject().className()}: edits=[{', '.join(edits)}], views=[{', '.join(views)}]"
+            f"挂载 [{self._host_kind}] {container.metaObject().className()}: edits=[{', '.join(edits)}], views=[{', '.join(views)}]"
         )
 
     def _get_live_search_edit(self) -> Optional[QtWidgets.QLineEdit]:
         if _is_alive(self._search_edit):
             return self._search_edit
         self._search_edit = None
-        if not _is_alive(self._container):
+        container = self._get_live_container()
+        if container is None:
             return None
-        assert self._container is not None
 
-        edits = [e for e in self._container.findChildren(QtWidgets.QLineEdit) if _is_alive(e)]
+        edits = [e for e in container.findChildren(QtWidgets.QLineEdit) if _is_alive(e)]
         chosen: Optional[QtWidgets.QLineEdit] = None
         for ed in edits:
             obj_name = (ed.objectName() or "").lower()
@@ -336,29 +447,36 @@ class ResourceTableController(QtCore.QObject):
 
         if chosen is not None:
             self._search_edit = chosen
-            chosen.installEventFilter(self)
             try:
-                chosen.textChanged.connect(self._on_search_text_changed)
+                c_ptr = int(shiboken6.getCppPointer(chosen)[0])
             except Exception:
-                pass
+                c_ptr = id(chosen)
+            if c_ptr not in self._connected_edit_ptrs:
+                self._connected_edit_ptrs.add(c_ptr)
+                chosen.installEventFilter(self)
+                for sig_name, sig in (("textChanged", chosen.textChanged), ("textEdited", chosen.textEdited)):
+                    try:
+                        sig.connect(self._on_search_text_changed)
+                    except Exception as exc:
+                        self._hook_mgr.log_diag(f"连接 {sig_name} 失败: {exc}")
         return self._search_edit
 
     def _get_live_native_view(self) -> Optional[QtWidgets.QAbstractItemView]:
         if _is_alive(self._native_view):
             try:
-                if self._native_view.isVisible():
+                if self._native_view.isVisible() or not self._is_container_visible():
                     return self._native_view
             except RuntimeError:
                 self._native_view = None
         else:
             self._native_view = None
 
-        if not _is_alive(self._container):
+        container = self._get_live_container()
+        if container is None:
             return None
-        assert self._container is not None
 
         all_views: List[QtWidgets.QAbstractItemView] = []
-        for v in self._container.findChildren(QtWidgets.QAbstractItemView):
+        for v in container.findChildren(QtWidgets.QAbstractItemView):
             if not _is_alive(v):
                 continue
             if v.objectName() == UNIFIED_VIEW_OBJECT_NAME:
@@ -397,13 +515,13 @@ class ResourceTableController(QtCore.QObject):
 
     def _bind_shelf_explorer_tree(self) -> None:
         """在库面板中监听左侧分类树切换，实现按分类精准隔离快照。"""
-        if self._host_kind != "shelf_library" or not _is_alive(self._container):
+        if self._host_kind != "shelf_library":
             return
-        if _is_alive(self._explorer_tree):
+        container = self._get_live_container()
+        if container is None or _is_alive(self._explorer_tree):
             return
-        assert self._container is not None
 
-        cur: Optional[QtWidgets.QWidget] = self._container
+        cur: Optional[QtWidgets.QWidget] = container
         shelf_root: Optional[QtWidgets.QWidget] = None
         while _is_alive(cur):
             if "Shelf::ComponentWidget" in cur.metaObject().className():  # type: ignore[union-attr]
@@ -422,8 +540,8 @@ class ResourceTableController(QtCore.QObject):
                     self._connected_tree_sel = sel_model
                     try:
                         sel_model.selectionChanged.connect(self._on_shelf_folder_changed)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._hook_mgr.log_diag(f"连接目录树 selectionChanged 失败: {exc}")
                 break
 
     def _get_folder_key(self) -> str:
@@ -454,20 +572,30 @@ class ResourceTableController(QtCore.QObject):
         if not edit.text().strip():
             self._schedule_snapshot()
         else:
-            QtCore.QTimer.singleShot(40, lambda: self._on_search_text_changed(edit.text()))
+            QtCore.QTimer.singleShot(40, self._refresh_search_after_folder_change)
+
+    def _refresh_search_after_folder_change(self) -> None:
+        if self._cleaned_up or self._activating:
+            return
+        edit = self._get_live_search_edit()
+        if edit is not None:
+            self._on_search_text_changed(edit.text())
 
     def _bind_shortcut_button(self) -> None:
-        if not _is_alive(self._container) or _is_alive(self._shortcut_btn):
+        container = self._get_live_container()
+        if container is None or _is_alive(self._shortcut_btn):
             return
         self._shortcut_btn = None
-        assert self._container is not None
-        for btn in self._container.findChildren(QtWidgets.QAbstractButton):
+        for btn in container.findChildren(QtWidgets.QAbstractButton):
             if _is_shortcut_toggle_button(btn):
                 self._shortcut_btn = btn
-                try:
-                    btn.toggled.connect(self._on_shortcut_mode_toggled)
-                except Exception:
-                    pass
+                b_ptr = id(btn)
+                if self._connected_btn_ptr != b_ptr:
+                    self._connected_btn_ptr = b_ptr
+                    try:
+                        btn.toggled.connect(self._on_shortcut_mode_toggled)
+                    except Exception as exc:
+                        self._hook_mgr.log_diag(f"连接快捷键按钮 toggled 失败: {exc}")
                 break
 
     def _provide_mime_types(self) -> List[str]:
@@ -498,12 +626,16 @@ class ResourceTableController(QtCore.QObject):
                     if _is_alive(model):
                         md = model.mimeData([idx])
                         if md is not None:
+                            if self._hook_mgr.user_store is not None:
+                                self._hook_mgr.user_store.record_usage(row_item.native_name)
                             return md
                 except Exception:
                     pass
 
         # 2. 跨语言原子节点：回放空搜索快照时保存的原生 MIME 数据
         if row_item.snapshot_item is not None and row_item.snapshot_item.mime_payload:
+            if self._hook_mgr.user_store is not None:
+                self._hook_mgr.user_store.record_usage(row_item.native_name)
             return _build_mime_data_from_payload(row_item.snapshot_item.mime_payload)
         return None
 
@@ -511,13 +643,13 @@ class ResourceTableController(QtCore.QObject):
         if _is_alive(self._unified_view):
             return self._unified_view
         self._unified_view = None
-        if not _is_alive(self._container):
+        container = self._get_live_container()
+        if container is None:
             return None
-        assert self._container is not None
 
         is_shelf = self._host_kind == "shelf_library"
         self._unified_view = UnifiedBilingualListView(
-            self._container,
+            container,
             single_click_activate=not is_shelf,
             drag_enabled=is_shelf,
             mime_provider=self._provide_mime_data if is_shelf else None,
@@ -544,8 +676,8 @@ class ResourceTableController(QtCore.QObject):
             model.layoutChanged.connect(self._on_native_model_reset)
             model.rowsInserted.connect(self._on_native_model_changed)
             model.rowsRemoved.connect(self._on_native_model_changed)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._hook_mgr.log_diag(f"连接模型信号失败: {exc}")
 
     def _on_native_model_reset(self, *_args) -> None:
         if self._cleaned_up or self._activating:
@@ -570,14 +702,18 @@ class ResourceTableController(QtCore.QObject):
             self._merge_timer.start(10)
 
     def on_shown_or_attached(self) -> None:
-        if self._cleaned_up or not _is_alive(self._container):
+        if self._cleaned_up or self._get_live_container() is None:
             return
         self._activating = False
         self._ime_composing = False
+        self._invisible_ticks = 0
+        self._logged_first_watch = False
         if self._host_kind == "browser_popup":
             self._current_cross_hits = []
+            self._last_processed_text = None
             if _is_alive(self._unified_view):
                 assert self._unified_view is not None
+                self._last_rendered_signature = None
                 self._unified_view.hide()
                 self._unified_view.reset_navigation_state()
         self._stop_poll_timer()
@@ -586,13 +722,16 @@ class ResourceTableController(QtCore.QObject):
         self._bind_shortcut_button()
         self._bind_shelf_explorer_tree()
         self._ensure_unified_view()
+        if _is_alive(self._popup_watch_timer):
+            assert self._popup_watch_timer is not None
+            self._popup_watch_timer.start()
 
         QtCore.QTimer.singleShot(0, self._on_after_shown)
         QtCore.QTimer.singleShot(60, self._capture_snapshot)
         QtCore.QTimer.singleShot(200, self._capture_snapshot)
 
     def _on_after_shown(self) -> None:
-        if self._cleaned_up or not _is_alive(self._container):
+        if self._cleaned_up or self._get_live_container() is None:
             return
         self._log_widget_tree_once()
         edit = self._get_live_search_edit()
@@ -613,21 +752,27 @@ class ResourceTableController(QtCore.QObject):
             self._snapshot_timer.start(25)
 
     def _capture_snapshot(self) -> None:
-        if self._cleaned_up or self._activating or not _is_alive(self._container):
-            return
-        edit = self._get_live_search_edit()
-        if edit is None or edit.text().strip() or self._is_shortcut_mode_active():
-            return
-
-        view = self._get_live_native_view()
-        if view is None:
-            return
         try:
-            model = view.model()
-        except RuntimeError:
-            self._native_view = None
-            return
-        if not _is_alive(model):
+            if self._cleaned_up or self._activating or self._get_live_container() is None:
+                return
+            edit = self._get_live_search_edit()
+            if edit is None or edit.text().strip() or self._is_shortcut_mode_active():
+                return
+
+            view = self._get_live_native_view()
+            if view is None:
+                return
+            try:
+                model = view.model()
+            except RuntimeError:
+                self._native_view = None
+                return
+            if not _is_alive(model):
+                return
+        except Exception:
+            self._hook_mgr.log_diag(
+                f"[{self._host_kind}] _capture_snapshot 前置异常:\n{traceback.format_exc()}"
+            )
             return
 
         row_count = model.rowCount()
@@ -645,20 +790,25 @@ class ResourceTableController(QtCore.QObject):
         # 库根目录/全库模式下同时存在 Compositing / FX-Map / Function 三类节点，
         # 不要用 Compositing 强行覆盖 Function 的同名节点（如 Dot）
         graph_hint = _infer_graph_type_hint(raw_names) if self._host_kind == "browser_popup" else None
+        if self._host_kind == "browser_popup":
+            self._popup_graph_hint = graph_hint
         capture_mime = self._host_kind == "shelf_library"
 
+        lib_dict = self._hook_mgr.lib_dict
         official_items: List[OfficialSnapshotItem] = []
+        atomic_cnt = 0
+        lib_cnt = 0
         for row, col0_idx, idx, name in raw_rows:
             entry = self._dict.lookup_by_native_name(name, graph_type_hint=graph_hint)
-            if entry is None:
+            lib_entry = lib_dict.lookup_by_native_name(name) if (entry is None and lib_dict is not None) else None
+            if entry is None and lib_entry is None:
                 continue
-            icon = _extract_icon_from_index(idx)
-            if icon.isNull() and col != 0 and col0_idx.isValid():
-                icon = _extract_icon_from_index(col0_idx)
+            if entry is not None:
+                atomic_cnt += 1
+            else:
+                lib_cnt += 1
+            icon, url = _extract_icon_and_url(idx, col0_idx, col)
             tooltip = str(idx.data(QtCore.Qt.ToolTipRole) or "")
-            url = _extract_url_from_index(idx)
-            if not url and col != 0 and col0_idx.isValid():
-                url = _extract_url_from_index(col0_idx)
             mime_payload = _clone_mime_payload(model, idx) if capture_mime else {}
             for fmt in mime_payload:
                 if fmt not in self._known_mime_formats:
@@ -668,6 +818,7 @@ class ResourceTableController(QtCore.QObject):
                 OfficialSnapshotItem(
                     native_name=name,
                     entry=entry,
+                    lib_entry=lib_entry,
                     icon=icon,
                     tooltip=tooltip,
                     url=url,
@@ -678,41 +829,74 @@ class ResourceTableController(QtCore.QObject):
 
         folder_key = self._get_folder_key()
         self._snapshots_by_folder[folder_key] = official_items
+        self._merged_lib_pool_cache = None
         if self._host_kind == "browser_popup" and official_items:
             self._hook_mgr.update_cached_popup_snapshot(official_items)
         elif self._host_kind == "shelf_library" and official_items:
             self._hook_mgr.update_cached_shelf_snapshot(official_items)
 
         self._hook_mgr.log_diag(
-            f"[{self._host_kind}] 快照目录={folder_key!r}: 总 {row_count} 项, 识别 {len(official_items)} 个官方双语原子节点"
+            f"[{self._host_kind}] 快照目录={folder_key!r}: 总 {row_count} 项, 原子 {atomic_cnt} / 库关键词 {lib_cnt}"
             + (f" (含MIME={len(self._known_mime_formats)}种格式)" if capture_mime else "")
         )
 
+    def _merge_builtin_library_entries(
+        self,
+        base_pool: List[OfficialSnapshotItem],
+        hint_key: Optional[str],
+    ) -> List[OfficialSnapshotItem]:
+        """将未出现在首屏缩略快照中的内置 506 个 .sbs 库节点合入检索池，确保倒角/Bevel 等可随时搜出。"""
+        lib_dict = self._hook_mgr.lib_dict
+        if lib_dict is None:
+            return base_pool
+        cache = self._merged_lib_pool_cache
+        if cache is not None and cache[0] == id(base_pool) and cache[1] == len(base_pool) and cache[2] == hint_key:
+            return cache[3]
+
+        existing_norms = {normalize_key(x.native_name) for x in base_pool}
+        merged = list(base_pool)
+        for le in lib_dict.entries:
+            if le.en_norm not in existing_norms:
+                existing_norms.add(le.en_norm)
+                merged.append(OfficialSnapshotItem(native_name=le.en_name, lib_entry=le))
+        self._merged_lib_pool_cache = (id(base_pool), len(base_pool), hint_key, merged)
+        return merged
+
     def _get_active_snapshot_pool(self) -> List[OfficialSnapshotItem]:
         folder_key = self._get_folder_key()
-        if folder_key in self._snapshots_by_folder:
-            return self._snapshots_by_folder[folder_key]
-
         if self._host_kind == "shelf_library":
+            low = folder_key.lower()
+            is_root = folder_key == "__shelf_root__" or low in ("库", "library")
+            if folder_key in self._snapshots_by_folder:
+                base = self._snapshots_by_folder[folder_key]
+                return self._merge_builtin_library_entries(base, folder_key) if is_root else base
+
             # 若用户直接带着搜索词切进「原子节点 / FxMap 节点 / 函数节点」或尚未做过空搜索快照的「库」根目录
             global_pool = self._hook_mgr.get_cached_shelf_snapshot()
             if not global_pool:
-                # 使用官方原子词典构造兜底候选池，确保无需先清空搜索框也能在库/原子目录搜到节点
+                # 使用官方原子词典 + 内置 .sbs 关键词索引构造兜底候选池，确保无需先清空搜索框也能在库/原子目录搜到节点
                 global_pool = [
                     OfficialSnapshotItem(native_name=e.zh_name, entry=e)
                     for e in self._dict.entries
                 ]
-            low = folder_key.lower()
             if any(k in low for k in ("原子", "atomic")):
-                return [x for x in global_pool if x.entry.graph_type == "Compositing"]
+                return [x for x in global_pool if x.entry is not None and x.entry.graph_type == "Compositing"]
             if any(k in low for k in ("fxmap", "fx-map")):
-                return [x for x in global_pool if x.entry.graph_type == "FX-Map"]
+                return [x for x in global_pool if x.entry is not None and x.entry.graph_type == "FX-Map"]
             if any(k in low for k in ("函数", "function")):
-                return [x for x in global_pool if x.entry.graph_type == "Function"]
-            if folder_key == "__shelf_root__" or low in ("库", "library"):
-                return global_pool
+                return [x for x in global_pool if x.entry is not None and x.entry.graph_type == "Function"]
+            if is_root:
+                return self._merge_builtin_library_entries(global_pool, folder_key)
             return []
 
+        if self._host_kind == "browser_popup":
+            base_popup = self._snapshots_by_folder.get(folder_key) or self._hook_mgr.get_cached_popup_snapshot()
+            if self._popup_graph_hint in (None, "Compositing"):
+                return self._merge_builtin_library_entries(base_popup, self._popup_graph_hint)
+            return base_popup
+
+        if folder_key in self._snapshots_by_folder:
+            return self._snapshots_by_folder[folder_key]
         return self._hook_mgr.get_cached_popup_snapshot()
 
     def _is_shortcut_mode_active(self) -> bool:
@@ -723,18 +907,31 @@ class ResourceTableController(QtCore.QObject):
         return bool(self._shortcut_btn.isChecked())
 
     def _sync_unified_geometry(self) -> None:
-        if not _is_alive(self._container):
+        container = self._get_live_container()
+        if container is None:
             return
         uview = self._ensure_unified_view()
         if uview is None:
             return
-        assert self._container is not None
+
+        coord_parent = uview.parentWidget()
+        if not _is_alive(coord_parent):
+            try:
+                uview.setParent(container)
+                coord_parent = container
+            except RuntimeError:
+                self._unified_view = None
+                uview = self._ensure_unified_view()
+                if uview is None:
+                    return
+                coord_parent = container
+        assert coord_parent is not None
 
         nview = self._get_live_native_view()
         if nview is not None:
             try:
                 uview.sync_layout_from(nview)
-                top_left = nview.mapTo(self._container, QtCore.QPoint(0, 0))
+                top_left = nview.mapTo(coord_parent, QtCore.QPoint(0, 0))
                 rect = QtCore.QRect(top_left, nview.size())
                 if rect.width() > 20 and rect.height() > 20:
                     uview.setGeometry(rect)
@@ -745,9 +942,9 @@ class ResourceTableController(QtCore.QObject):
                 self._native_view = None
 
         edit = self._get_live_search_edit()
-        top_y = (edit.mapTo(self._container, QtCore.QPoint(0, edit.height())).y() + 4) if edit else 32
+        top_y = (edit.mapTo(coord_parent, QtCore.QPoint(0, edit.height())).y() + 4) if edit else 32
         uview.setGeometry(
-            QtCore.QRect(2, top_y, max(120, self._container.width() - 4), max(80, self._container.height() - top_y - 4))
+            QtCore.QRect(2, top_y, max(120, coord_parent.width() - 4), max(80, coord_parent.height() - top_y - 4))
         )
         if uview.isVisible():
             uview.raise_()
@@ -761,42 +958,113 @@ class ResourceTableController(QtCore.QObject):
             if edit is not None:
                 self._on_search_text_changed(edit.text())
 
+    def _sync_from_live_edit_if_needed(self) -> None:
+        try:
+            if self._cleaned_up or self._activating or self._get_live_container() is None:
+                return
+            if self._host_kind == "browser_popup" and not self._is_container_visible():
+                self._invisible_ticks += 1
+                if self._invisible_ticks >= 6 and _is_alive(self._popup_watch_timer):
+                    assert self._popup_watch_timer is not None
+                    self._popup_watch_timer.stop()
+                    self._hook_mgr.log_diag("[browser_popup] 连续不可见，停止 watch 定时器")
+                return
+            self._invisible_ticks = 0
+            edit = self._get_live_search_edit()
+            if edit is None:
+                # 若原先缓存的 QLineEdit 已被替换为新实例，允许重新搜寻
+                self._search_edit = None
+                self._connected_edit_ptrs.clear()
+                edit = self._get_live_search_edit()
+                if edit is None:
+                    return
+            txt = edit.text()
+            if not self._logged_first_watch and self._host_kind == "browser_popup":
+                self._logged_first_watch = True
+                self._hook_mgr.log_diag(
+                    f"[browser_popup] watch_timer 首次检查: vis={self._is_container_visible()}, "
+                    f"edit={edit.objectName()!r}, text={txt!r}, last={self._last_processed_text!r}"
+                )
+            if txt != self._last_processed_text:
+                self._on_search_text_changed(txt)
+        except Exception:
+            self._hook_mgr.log_diag(
+                f"[{self._host_kind}] _sync_from_live_edit_if_needed 异常:\n{traceback.format_exc()}"
+            )
+
     def _on_search_text_changed(self, text: str) -> None:
-        if self._cleaned_up or self._activating or not _is_alive(self._container):
-            return
-        uview = self._ensure_unified_view()
-        if uview is None:
-            return
-        if not self._hook_mgr.enabled or self._is_shortcut_mode_active():
-            self._current_cross_hits = []
-            uview.hide()
-            return
+        try:
+            self._last_processed_text = text
+            stripped = text.strip()
+            live_container = self._get_live_container()
+            if self._cleaned_up or self._activating or live_container is None:
+                if stripped and not self._activating:
+                    self._hook_mgr.log_diag(
+                        f"[{self._host_kind}] _on_search_text_changed({stripped!r}) 早退: "
+                        f"cleaned={self._cleaned_up}, activating={self._activating}, "
+                        f"raw_alive={_is_alive(self._container)}, live_container={live_container is not None}"
+                    )
+                return
+            uview = self._ensure_unified_view()
+            if uview is None:
+                if stripped:
+                    self._hook_mgr.log_diag(f"[{self._host_kind}] 搜索 {stripped!r} 早退: uview is None")
+                return
+            user_store = self._hook_mgr.user_store
+            shelf_disabled = (
+                self._host_kind == "shelf_library"
+                and user_store is not None
+                and not user_store.settings.enable_shelf_hook
+            )
+            if not self._hook_mgr.enabled or shelf_disabled or self._is_shortcut_mode_active():
+                self._current_cross_hits = []
+                self._last_rendered_signature = None
+                uview.hide()
+                if stripped:
+                    self._hook_mgr.log_diag(
+                        f"[{self._host_kind}] 搜索 {stripped!r} 已跳过: enabled={self._hook_mgr.enabled}, "
+                        f"shelf_disabled={shelf_disabled}, shortcut_mode={self._is_shortcut_mode_active()}"
+                    )
+                return
 
-        query = text.strip()
-        if not query:
-            self._current_cross_hits = []
-            uview.hide()
+            query = stripped
+            if not query:
+                self._current_cross_hits = []
+                self._last_rendered_signature = None
+                uview.hide()
+                uview.reset_navigation_state()
+                self._schedule_snapshot()
+                return
+
+            pool = self._get_active_snapshot_pool()
+            cross_hits = (
+                search_cross_language_hits(query, pool, limit=30, user_store=user_store)
+                if pool
+                else []
+            )
+            self._current_cross_hits = cross_hits
+
+            if not cross_hits:
+                self._last_rendered_signature = None
+                uview.hide()
+                uview.reset_navigation_state()
+                self._hook_mgr.log_diag(
+                    f"[{self._host_kind}] 搜索 {query!r}: 候选池={len(pool)} 项, 无跨语言命中 (走原生过滤)"
+                )
+                return
+
             uview.reset_navigation_state()
-            self._schedule_snapshot()
-            return
-
-        pool = self._get_active_snapshot_pool()
-        cross_hits = search_cross_language_hits(query, pool, limit=30) if pool else []
-        self._current_cross_hits = cross_hits
-
-        if not cross_hits:
-            uview.hide()
-            uview.reset_navigation_state()
-            return
-
-        uview.reset_navigation_state()
-        self._rebuild_unified_list()
-        self._hook_mgr.log_diag(
-            f"[{self._host_kind}] 搜索 {query!r}: cross_hits={[h.item.native_name for h in cross_hits[:5]]}, "
-            f"uview_vis={uview.isVisible()}, uview_geom={uview.geometry().getRect()}"
-        )
-        QtCore.QTimer.singleShot(35, self._rebuild_unified_list_if_active)
-        QtCore.QTimer.singleShot(110, self._rebuild_unified_list_if_active)
+            self._rebuild_unified_list()
+            self._hook_mgr.log_diag(
+                f"[{self._host_kind}] 搜索 {query!r}: cross_hits={[h.item.native_name for h in cross_hits[:5]]}, "
+                f"uview_vis={uview.isVisible()}, uview_geom={uview.geometry().getRect()}"
+            )
+            QtCore.QTimer.singleShot(35, self._rebuild_unified_list_if_active)
+            QtCore.QTimer.singleShot(110, self._rebuild_unified_list_if_active)
+        except Exception:
+            self._hook_mgr.log_diag(
+                f"[{self._host_kind}] _on_search_text_changed({text!r}) 异常:\n{traceback.format_exc()}"
+            )
 
     def _rebuild_unified_list_if_active(self) -> None:
         if self._cleaned_up or self._activating or not self._current_cross_hits:
@@ -822,13 +1090,8 @@ class ResourceTableController(QtCore.QObject):
         rows: List[UnifiedRowItem] = []
         max_d = 3 if isinstance(view, QtWidgets.QTreeView) else 0
         for row, col0_idx, idx, name in _iter_model_indices(model, col, max_depth=max_d):
-            icon = _extract_icon_from_index(idx)
-            if icon.isNull() and col != 0 and col0_idx.isValid():
-                icon = _extract_icon_from_index(col0_idx)
+            icon, url = _extract_icon_and_url(idx, col0_idx, col)
             tooltip = str(idx.data(QtCore.Qt.ToolTipRole) or "")
-            url = _extract_url_from_index(idx)
-            if not url and col != 0 and col0_idx.isValid():
-                url = _extract_url_from_index(col0_idx)
             rows.append(
                 UnifiedRowItem(
                     native_name=name,
@@ -843,12 +1106,13 @@ class ResourceTableController(QtCore.QObject):
         return rows
 
     def _rebuild_unified_list(self) -> None:
-        if self._cleaned_up or self._activating or not _is_alive(self._container):
+        if self._cleaned_up or self._activating or self._get_live_container() is None:
             return
         uview = self._ensure_unified_view()
         if uview is None:
             return
         if not self._current_cross_hits or not self._hook_mgr.enabled or self._is_shortcut_mode_active():
+            self._last_rendered_signature = None
             uview.hide()
             return
 
@@ -861,6 +1125,9 @@ class ResourceTableController(QtCore.QObject):
         unified: List[UnifiedRowItem] = []
         added_keys: Set[Tuple[str, str]] = set()
 
+        user_store = self._hook_mgr.user_store
+        show_sec = user_store.settings.show_secondary_label if user_store is not None else True
+
         for hit in self._current_cross_hits:
             snap = hit.item
             matched_native = native_by_key.get((normalize_key(snap.native_name), snap.url))
@@ -868,7 +1135,7 @@ class ResourceTableController(QtCore.QObject):
                 matched_native = native_by_name.get(normalize_key(snap.native_name))
             row_item = UnifiedRowItem(
                 native_name=snap.native_name,
-                secondary_name=snap.secondary_name,
+                secondary_name=snap.secondary_name if show_sec else "",
                 icon=snap.icon,
                 tooltip=snap.tooltip,
                 url=snap.url,
@@ -888,8 +1155,11 @@ class ResourceTableController(QtCore.QObject):
             added_keys.add(key)
             unified.append(n_item)
 
+        sig = tuple((r.native_name, r.url, r.is_cross_hit, r.native_row) for r in unified)
         self._sync_unified_geometry()
-        uview.set_rows(unified)
+        if sig != self._last_rendered_signature:
+            self._last_rendered_signature = sig
+            uview.set_rows(unified)
         uview.show()
         uview.raise_()
 
@@ -904,11 +1174,11 @@ class ResourceTableController(QtCore.QObject):
         self._pending_poll_timer = None
 
     def _is_container_visible(self) -> bool:
-        if not _is_alive(self._container):
+        container = self._get_live_container()
+        if container is None:
             return False
-        assert self._container is not None
         try:
-            return bool(self._container.isVisible())
+            return bool(container.isVisible())
         except RuntimeError:
             return False
 
@@ -959,7 +1229,8 @@ class ResourceTableController(QtCore.QObject):
     ) -> bool:
         view = self._get_live_native_view()
         edit = self._get_live_search_edit()
-        if view is None or edit is None or not _is_alive(self._container):
+        container = self._get_live_container()
+        if view is None or edit is None or container is None:
             return False
 
         try:
@@ -1042,20 +1313,26 @@ class ResourceTableController(QtCore.QObject):
                 self._hook_mgr.log_diag(f"原生激活成功 (KeyReturn): {display_name}")
                 return True
 
-            if self._host_kind == "browser_popup" and url and _is_alive(self._container):
-                try:
-                    ok = QtCore.QMetaObject.invokeMethod(
-                        self._container,
-                        "urlSelected",
-                        QtCore.Qt.DirectConnection,
-                        QtCore.Q_ARG(str, url),
-                    )
-                    if ok and _is_alive(self._container):
-                        self._container.close()
-                        self._hook_mgr.log_diag(f"原生激活成功 (urlSelected): {display_name}")
-                        return True
-                except Exception:
-                    pass
+            if self._host_kind == "browser_popup" and url:
+                container = self._get_live_container()
+                if container is not None:
+                    win = container.window()
+                    targets = [container] + ([win] if _is_alive(win) and win is not container else [])
+                    for inv_target in targets:
+                        try:
+                            ok = QtCore.QMetaObject.invokeMethod(
+                                inv_target,
+                                "urlSelected",
+                                QtCore.Qt.DirectConnection,
+                                QtCore.Q_ARG(str, url),
+                            )
+                            if ok:
+                                if _is_alive(inv_target):
+                                    inv_target.close()
+                                self._hook_mgr.log_diag(f"原生激活成功 (urlSelected): {display_name}")
+                                return True
+                        except Exception:
+                            pass
         except RuntimeError as exc:
             self._hook_mgr.log_diag(f"激活期间 Qt 对象已销毁: {exc}")
 
@@ -1076,8 +1353,12 @@ class ResourceTableController(QtCore.QObject):
             return
         self._activating = True
         self._stop_poll_timer()
+        if self._hook_mgr.user_store is not None:
+            canon = row_item.snapshot_item.canonical_en_name if row_item.snapshot_item else ""
+            self._hook_mgr.user_store.record_usage(row_item.native_name, canon)
         if _is_alive(self._unified_view):
             assert self._unified_view is not None
+            self._last_rendered_signature = None
             self._unified_view.hide()
 
         # 首选项快捷键页面：填入原生名称并把完整原生快捷键录入界面交还用户
@@ -1099,11 +1380,7 @@ class ResourceTableController(QtCore.QObject):
             return
 
         self._set_native_search_text(row_item.native_name)
-        if self._host_kind == "shelf_library":
-            # 库面板跨语言双击：等待原生列表过滤到目标行后触发原生双击（或由用户直接从统一列表拖拽）
-            self._poll_and_confirm(row_item, attempt=0)
-        else:
-            self._poll_and_confirm(row_item, attempt=0)
+        self._poll_and_confirm(row_item, attempt=0)
 
     def _poll_and_confirm(self, row_item: UnifiedRowItem, attempt: int) -> None:
         if self._cleaned_up or not self._is_container_visible():
@@ -1118,7 +1395,14 @@ class ResourceTableController(QtCore.QObject):
             return
 
         if attempt == 12:
-            self._set_native_search_text("")
+            # 仅原子节点清空搜索框可露出全量默认列表；内置 .sbs 库节点（如 Bevel）需保留英文名以便异步加载命中
+            is_lib_only = (
+                row_item.snapshot_item is not None
+                and row_item.snapshot_item.entry is None
+                and row_item.snapshot_item.lib_entry is not None
+            )
+            if not is_lib_only:
+                self._set_native_search_text("")
 
         if attempt >= 35:
             if self._host_kind == "browser_popup":
@@ -1128,9 +1412,12 @@ class ResourceTableController(QtCore.QObject):
                 self._hook_mgr.log_diag(
                     f"原生轮询超时，sd.api 兜底创建 {row_item.native_name}: {'成功' if ok else '失败'}"
                 )
-                if ok and _is_alive(self._container):
-                    assert self._container is not None
-                    self._container.close()
+                if ok:
+                    container = self._get_live_container()
+                    if container is not None:
+                        win = container.window()
+                        target_close = win if _is_alive(win) else container
+                        target_close.close()
             self._activating = False
             return
 
@@ -1153,12 +1440,18 @@ class ResourceTableController(QtCore.QObject):
             return False
 
         if self._host_kind == "browser_popup" and _is_alive(self._container) and watched is self._container and ev_type == QtCore.QEvent.Hide:
+            self._hook_mgr.log_diag("[browser_popup] 收到 QEvent.Hide")
             self._activating = False
             self._ime_composing = False
             self._current_cross_hits = []
+            self._last_processed_text = None
             self._stop_poll_timer()
+            if _is_alive(self._popup_watch_timer):
+                assert self._popup_watch_timer is not None
+                self._popup_watch_timer.stop()
             if _is_alive(self._unified_view):
                 assert self._unified_view is not None
+                self._last_rendered_signature = None
                 self._unified_view.hide()
                 self._unified_view.reset_navigation_state()
             return False
@@ -1168,33 +1461,41 @@ class ResourceTableController(QtCore.QObject):
                 im_ev = event  # type: ignore[assignment]
                 if hasattr(im_ev, "preeditString"):
                     self._ime_composing = bool(im_ev.preeditString())
+                QtCore.QTimer.singleShot(10, self._sync_from_live_edit_if_needed)
                 return False
 
-            if ev_type == QtCore.QEvent.KeyPress and _is_alive(self._unified_view) and self._unified_view.isVisible():
-                if self._ime_composing:
-                    return False
-                key_ev = event  # type: ignore[assignment]
-                key = key_ev.key()
-                if key == QtCore.Qt.Key_Down:
-                    self._unified_view.move_selection(1)
-                    return True
-                if key == QtCore.Qt.Key_Up:
-                    self._unified_view.move_selection(-1)
-                    return True
-                if key == QtCore.Qt.Key_PageDown:
-                    self._unified_view.move_selection(10)
-                    return True
-                if key == QtCore.Qt.Key_PageUp:
-                    self._unified_view.move_selection(-10)
-                    return True
-                if key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
-                    item = self._unified_view.current_row_item()
-                    if item is not None:
-                        self._on_unified_row_activated(item)
+            if ev_type == QtCore.QEvent.KeyRelease:
+                QtCore.QTimer.singleShot(5, self._sync_from_live_edit_if_needed)
+                return False
+
+            if ev_type == QtCore.QEvent.KeyPress:
+                QtCore.QTimer.singleShot(15, self._sync_from_live_edit_if_needed)
+                if _is_alive(self._unified_view) and self._unified_view.isVisible():
+                    if self._ime_composing:
+                        return False
+                    key_ev = event  # type: ignore[assignment]
+                    key = key_ev.key()
+                    if key == QtCore.Qt.Key_Down:
+                        self._unified_view.move_selection(1)
                         return True
-                if key == QtCore.Qt.Key_Escape:
-                    self._unified_view.hide()
-                    return False
+                    if key == QtCore.Qt.Key_Up:
+                        self._unified_view.move_selection(-1)
+                        return True
+                    if key == QtCore.Qt.Key_PageDown:
+                        self._unified_view.move_selection(10)
+                        return True
+                    if key == QtCore.Qt.Key_PageUp:
+                        self._unified_view.move_selection(-10)
+                        return True
+                    if key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                        item = self._unified_view.current_row_item()
+                        if item is not None:
+                            self._on_unified_row_activated(item)
+                            return True
+                    if key == QtCore.Qt.Key_Escape:
+                        self._last_rendered_signature = None
+                        self._unified_view.hide()
+                        return False
 
         return False
 
@@ -1203,7 +1504,7 @@ class ResourceTableController(QtCore.QObject):
             return
         self._cleaned_up = True
         self._stop_poll_timer()
-        for t in (self._snapshot_timer, self._merge_timer):
+        for t in (self._snapshot_timer, self._merge_timer, self._popup_watch_timer):
             if _is_alive(t):
                 try:
                     t.stop()
@@ -1216,11 +1517,40 @@ class ResourceTableController(QtCore.QObject):
                 except Exception:
                     pass
         if _is_alive(self._search_edit):
+            assert self._search_edit is not None
+            for sig in (self._search_edit.textChanged, self._search_edit.textEdited):
+                try:
+                    sig.disconnect(self._on_search_text_changed)
+                except Exception:
+                    pass
+        self._connected_edit_ptrs.clear()
+        self._merged_lib_pool_cache = None
+        self._connected_btn_ptr = None
+        self._last_processed_text = None
+        if _is_alive(self._shortcut_btn):
             try:
-                assert self._search_edit is not None
-                self._search_edit.textChanged.disconnect(self._on_search_text_changed)
+                assert self._shortcut_btn is not None
+                self._shortcut_btn.toggled.disconnect(self._on_shortcut_mode_toggled)
             except Exception:
                 pass
+        if _is_alive(self._connected_tree_sel):
+            try:
+                assert self._connected_tree_sel is not None
+                self._connected_tree_sel.selectionChanged.disconnect(self._on_shelf_folder_changed)
+            except Exception:
+                pass
+        if _is_alive(self._connected_model):
+            assert self._connected_model is not None
+            for sig, slot in (
+                (self._connected_model.modelReset, self._on_native_model_reset),
+                (self._connected_model.layoutChanged, self._on_native_model_reset),
+                (self._connected_model.rowsInserted, self._on_native_model_changed),
+                (self._connected_model.rowsRemoved, self._on_native_model_changed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except Exception:
+                    pass
         if _is_alive(self._unified_view):
             try:
                 assert self._unified_view is not None
@@ -1228,9 +1558,14 @@ class ResourceTableController(QtCore.QObject):
                 self._unified_view.deleteLater()
             except Exception:
                 pass
+        self._snapshots_by_folder.clear()
+        self._current_cross_hits.clear()
+        self._last_rendered_signature = None
         self._container = None
         self._search_edit = None
         self._native_view = None
+        self._shortcut_btn = None
+        self._explorer_tree = None
         self._unified_view = None
         self._connected_model = None
         self._connected_tree_sel = None
@@ -1239,13 +1574,22 @@ class ResourceTableController(QtCore.QObject):
 class UnifiedResourceHookManager(QtCore.QObject):
     """全局管理所有 ResourceTableWidget 搜索框（弹窗 + 库面板 + 快捷键面板）。"""
 
-    def __init__(self, dictionary: OfficialBilingualDictionary, parent: Optional[QtCore.QObject] = None) -> None:
+    def __init__(
+        self,
+        dictionary: OfficialBilingualDictionary,
+        lib_dict: Optional["LibraryKeywordDictionary"] = None,
+        user_store: Optional["PluginUserStore"] = None,
+        parent: Optional[QtCore.QObject] = None,
+    ) -> None:
         super().__init__(parent)
         self._dict = dictionary
+        self._lib_dict = lib_dict
+        self._user_store = user_store
         self._enabled: bool = True
         self._controllers: "weakref.WeakKeyDictionary[QtWidgets.QWidget, ResourceTableController]" = (
             weakref.WeakKeyDictionary()
         )
+        self._controllers_by_ptr: Dict[int, ResourceTableController] = {}
         self._cached_popup_snapshot: List[OfficialSnapshotItem] = []
         self._cached_shelf_snapshot: List[OfficialSnapshotItem] = []
         self._diag_log: Deque[str] = deque(maxlen=300)
@@ -1258,6 +1602,63 @@ class UnifiedResourceHookManager(QtCore.QObject):
             pass
 
     @property
+    def lib_dict(self) -> Optional["LibraryKeywordDictionary"]:
+        return self._lib_dict
+
+    @property
+    def user_store(self) -> Optional["PluginUserStore"]:
+        return self._user_store
+
+    def register_controller_alias(self, target: QtWidgets.QWidget, ctrl: ResourceTableController) -> None:
+        if not _is_alive(target):
+            return
+        self._controllers[target] = ctrl
+        try:
+            ptr = int(shiboken6.getCppPointer(target)[0])
+        except Exception:
+            ptr = id(target)
+        self._controllers_by_ptr[ptr] = ctrl
+
+    def refresh_active_views(self) -> None:
+        """设置页保存后即时刷新当前已打开面板的搜索结果与显示选项。"""
+        for ctrl in list(set(self._controllers_by_ptr.values())):
+            if not ctrl._cleaned_up:
+                ed = ctrl._get_live_search_edit()
+                if ed is not None and ed.text().strip():
+                    ctrl._last_rendered_signature = None
+                    ctrl._on_search_text_changed(ed.text())
+
+    def inspect_widget_under_cursor(self) -> str:
+        """抓取当前鼠标所在控件及其从内到外的完整 Qt 层级树，用于实机排查停靠面板类名。"""
+        pos = QtGui.QCursor.pos()
+        w = QtWidgets.QApplication.widgetAt(pos)
+        if not _is_alive(w):
+            return f"鼠标坐标 ({pos.x()}, {pos.y()}) 处未命中 Qt 控件（可能位于非本应用窗口）。"
+        lines: List[str] = [f"=== 控件探针快照 @ ({pos.x()}, {pos.y()}) ==="]
+        cur: Optional[QtWidgets.QWidget] = w
+        depth = 0
+        while _is_alive(cur) and depth < 16:
+            assert cur is not None
+            try:
+                cls = cur.metaObject().className()
+            except Exception:
+                cls = "<unknown>"
+            extra = ""
+            if isinstance(cur, QtWidgets.QLineEdit):
+                extra = f" text={cur.text()!r} ph={cur.placeholderText()!r}"
+            elif isinstance(cur, QtWidgets.QAbstractItemView):
+                m = cur.model()
+                extra = f" rows={m.rowCount() if _is_alive(m) else -1}"
+            lines.append(
+                f"  [{depth}] {cls} | objName={cur.objectName()!r} | vis={cur.isVisible()} | size={cur.width()}x{cur.height()}{extra}"
+            )
+            cur = cur.parentWidget()
+            depth += 1
+        snap = "\n".join(lines)
+        self.log_diag(snap)
+        return snap
+
+    @property
     def enabled(self) -> bool:
         return self._enabled
 
@@ -1265,7 +1666,7 @@ class UnifiedResourceHookManager(QtCore.QObject):
     def enabled(self, value: bool) -> None:
         self._enabled = bool(value)
         if not self._enabled:
-            for ctrl in list(self._controllers.values()):
+            for ctrl in list(set(self._controllers_by_ptr.values())):
                 if _is_alive(ctrl._unified_view):
                     ctrl._unified_view.hide()
 
@@ -1287,6 +1688,9 @@ class UnifiedResourceHookManager(QtCore.QObject):
         for k, v in list(self._controllers.items()):
             if v is ctrl:
                 self._controllers.pop(k, None)
+        for ptr, v in list(self._controllers_by_ptr.items()):
+            if v is ctrl:
+                self._controllers_by_ptr.pop(ptr, None)
 
     def update_cached_popup_snapshot(self, items: List[OfficialSnapshotItem]) -> None:
         if items:
@@ -1310,7 +1714,7 @@ class UnifiedResourceHookManager(QtCore.QObject):
             return
         app.installEventFilter(self)
         self._installed = True
-        self.log_diag("v3.0 已安装全局 ResourceTableWidget 监听器（添加节点弹窗 + 库面板 + 快捷键）。")
+        self.log_diag("v3.1.0 已安装全局 ResourceTableWidget 监听器（添加节点弹窗 + 库面板 + 快捷键）。")
         # 立即扫描主界面已打开的停靠库面板 / 窗口
         self.scan_existing_widgets()
 
@@ -1331,12 +1735,19 @@ class UnifiedResourceHookManager(QtCore.QObject):
     def _attach_target(self, target: QtWidgets.QWidget, host_kind: str) -> None:
         if not _is_alive(target):
             return
-        ctrl = self._controllers.get(target)
+        try:
+            ptr = int(shiboken6.getCppPointer(target)[0])
+        except Exception:
+            ptr = id(target)
+        ctrl = self._controllers_by_ptr.get(ptr) or self._controllers.get(target)
         if ctrl is None or ctrl._cleaned_up:
             ctrl = ResourceTableController(target, host_kind, self._dict, self)
             self._controllers[target] = ctrl
+            self._controllers_by_ptr[ptr] = ctrl
             ctrl.on_shown_or_attached()
         elif host_kind == "browser_popup":
+            self._controllers[target] = ctrl
+            self._controllers_by_ptr[ptr] = ctrl
             ctrl.on_shown_or_attached()
 
     def _find_host_for_focused_line_edit(self, edit: QtWidgets.QLineEdit) -> Optional[Tuple[QtWidgets.QWidget, str]]:
@@ -1415,16 +1826,43 @@ class UnifiedResourceHookManager(QtCore.QObject):
         return results
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        ev_type = event.type()
-        if ev_type == QtCore.QEvent.Show:
-            for target, host_kind in self._find_targets_in_widget(watched):
-                self._attach_target(target, host_kind)
-        elif ev_type == QtCore.QEvent.FocusIn and isinstance(watched, QtWidgets.QLineEdit):
-            found = self._find_host_for_focused_line_edit(watched)
-            if found is not None:
-                target, host_kind = found
-                if target not in self._controllers or self._controllers[target]._cleaned_up:
+        try:
+            ev_type = event.type()
+            if ev_type == QtCore.QEvent.Show:
+                for target, host_kind in self._find_targets_in_widget(watched):
                     self._attach_target(target, host_kind)
+            elif ev_type in (QtCore.QEvent.FocusIn, QtCore.QEvent.KeyRelease) and isinstance(watched, QtWidgets.QLineEdit):
+                found = self._find_host_for_focused_line_edit(watched)
+                if found is not None:
+                    target, host_kind = found
+                    try:
+                        ptr = int(shiboken6.getCppPointer(target)[0])
+                    except Exception:
+                        ptr = id(target)
+                    ctrl = self._controllers_by_ptr.get(ptr) or self._controllers.get(target)
+                    if ctrl is None or ctrl._cleaned_up:
+                        self._attach_target(target, host_kind)
+                    else:
+                        if not _is_alive(ctrl._container) and _is_alive(target):
+                            ctrl._container = target
+                            ctrl._wire_container_lifecycle(target)
+                            self.register_controller_alias(target, ctrl)
+                        try:
+                            w_ptr = int(shiboken6.getCppPointer(watched)[0])
+                        except Exception:
+                            w_ptr = id(watched)
+                        try:
+                            e_ptr = int(shiboken6.getCppPointer(ctrl._search_edit)[0]) if _is_alive(ctrl._search_edit) else -1
+                        except Exception:
+                            e_ptr = id(ctrl._search_edit) if ctrl._search_edit is not None else -1
+                        if w_ptr != e_ptr:
+                            ctrl._search_edit = watched
+                            ctrl._get_live_search_edit()
+                        else:
+                            ctrl._search_edit = watched
+                        ctrl._sync_from_live_edit_if_needed()
+        except Exception:
+            self.log_diag(f"[HookManager] eventFilter 异常:\n{traceback.format_exc()}")
         return False
 
     def uninstall(self) -> None:
@@ -1436,10 +1874,11 @@ class UnifiedResourceHookManager(QtCore.QObject):
                 except Exception:
                     pass
             self._installed = False
-        for ctrl in list(self._controllers.values()):
+        for ctrl in list(self._controllers_by_ptr.values()):
             try:
                 ctrl.cleanup()
             except Exception:
                 pass
         self._controllers.clear()
+        self._controllers_by_ptr.clear()
         self.log_diag("已卸载全局 ResourceTableWidget 监听器。")
