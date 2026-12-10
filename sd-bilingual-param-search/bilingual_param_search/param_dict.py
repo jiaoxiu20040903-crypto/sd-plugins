@@ -10,7 +10,12 @@ Substance 3D Designer 14.1.0 属性参数中英双语与同义词词典
 
 from __future__ import annotations
 
+import json
+import os
 from typing import Dict, List, Set
+
+_PLUGIN_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CUSTOM_ALIASES_FILENAME = "custom_aliases.json"
 
 # 1. 复合短语精确补充（优先级最高，保留整组高频表达）
 PHRASE_ALIASES: Dict[str, List[str]] = {
@@ -462,47 +467,134 @@ WORD_ALIASES: Dict[str, List[str]] = {
     "attributes": ["属性", "特性"],
 }
 
-# 3. 高频中文单字/双字词的轻量汉语拼音映射（仅用于常见参数词汇拼音检索）
+# 3. 高频中文单字轻量汉语全拼映射（首字母与全拼均可直接衍生）
 _CN_PINYIN_CHAR_MAP: Dict[str, str] = {
-    "随": "s", "机": "j", "缩": "s", "放": "f", "大": "d", "小": "x",
-    "尺": "c", "寸": "c", "比": "b", "例": "l", "数": "s", "量": "l",
-    "个": "g", "旋": "x", "转": "z", "角": "j", "度": "d", "位": "w",
-    "置": "z", "偏": "p", "移": "y", "对": "d", "称": "c", "镜": "j",
-    "像": "x", "样": "y", "式": "s", "图": "t", "案": "a", "形": "x",
-    "状": "z", "分": "f", "布": "b", "过": "g", "滤": "l", "采": "c",
-    "颜": "y", "色": "s", "相": "x", "饱": "b", "和": "h", "亮": "l",
-    "明": "m", "暗": "a", "反": "f", "差": "c", "强": "q", "遮": "z",
-    "罩": "z", "蒙": "m", "版": "b", "粗": "c", "糙": "c", "金": "j",
-    "属": "s", "高": "g", "法": "f", "线": "x", "光": "g", "泽": "z",
-    "平": "p", "铺": "p", "重": "c", "复": "f", "不": "b", "透": "t",
-    "混": "h", "合": "h", "模": "m", "基": "j", "本": "b", "参": "c",
-    "实": "s", "性": "x", "输": "s", "出": "c", "入": "r", "种": "z",
-    "子": "z", "扩": "k", "展": "z", "正": "z", "方": "f", "非": "f",
-    "宽": "k", "深": "s", "厚": "h", "长": "c", "半": "b", "径": "j",
-    "圆": "y", "边": "b", "缘": "y", "曲": "q", "率": "l", "斜": "x",
-    "坡": "p", "倒": "d", "模糊": "mh", "模": "m", "糊": "h", "噪": "z",
-    "波": "b", "点": "d", "变": "b", "扭": "n", "扰": "r", "动": "d",
-    "乱": "l", "序": "x", "梯": "t", "渐": "j", "阈": "y", "值": "z",
-    "均": "j", "衡": "h", "全": "q", "局": "j", "部": "b", "整": "z",
-    "体": "t", "向": "x", "水": "s", "垂": "c", "直": "z", "横": "h",
-    "纵": "z", "纹": "w", "理": "l", "贴": "t", "磨": "m", "损": "s",
-    "划": "h", "痕": "h", "裂": "l", "缝": "f", "脏": "z", "污": "w",
-    "锈": "x", "灰": "h", "尘": "c", "清": "q", "漆": "q", "发": "f",
-    "自": "z", "置": "z", "换": "h", "各": "g", "异": "y", "灰": "h",
-    "阶": "j", "泛": "f", "洪": "h", "填": "t", "充": "c", "块": "k",
-    "滑": "h", "锐": "r", "化": "h", "浮": "f", "雕": "d", "挤": "j",
-    "距": "j", "离": "l", "环": "h", "境": "j", "闭": "b", "塞": "s",
-    "卡": "k", "通": "t", "木": "m", "砖": "z", "石": "s", "布": "b",
-    "皮": "p", "革": "g", "雪": "x", "开": "k", "关": "g", "启": "q",
-    "用": "y", "禁": "j", "固": "g", "定": "d", "绝": "j", "相": "x",
-    "父": "f", "级": "j", "预": "y", "览": "l", "显": "x", "示": "s",
-    "辅": "f", "助": "z", "最": "z", "上": "s", "下": "x", "左": "z",
-    "右": "y", "顶": "d", "底": "d", "前": "q", "后": "h", "网": "w",
-    "格": "g", "瓷": "c", "瓦": "w", "片": "p", "飞": "f", "溅": "j",
-    "散": "s", "段": "d", "细": "x", "胞": "b", "晶": "j", "单": "d",
-    "元": "y", "节": "j", "点": "d", "外": "w", "内": "n", "质": "z",
-    "材": "c", "感": "g", "表": "b", "面": "m", "切": "q", "界": "j",
+    "随": "sui", "机": "ji", "缩": "suo", "放": "fang", "大": "da", "小": "xiao",
+    "尺": "chi", "寸": "cun", "比": "bi", "例": "li", "数": "shu", "量": "liang",
+    "个": "ge", "旋": "xuan", "转": "zhuan", "角": "jiao", "度": "du", "位": "wei",
+    "置": "zhi", "偏": "pian", "移": "yi", "对": "dui", "称": "cheng", "镜": "jing",
+    "像": "xiang", "样": "yang", "式": "shi", "图": "tu", "案": "an", "形": "xing",
+    "状": "zhuang", "分": "fen", "布": "bu", "过": "guo", "滤": "lv", "采": "cai",
+    "颜": "yan", "色": "se", "相": "xiang", "饱": "bao", "和": "he", "亮": "liang",
+    "明": "ming", "暗": "an", "反": "fan", "差": "cha", "强": "qiang", "遮": "zhe",
+    "罩": "zhao", "蒙": "meng", "版": "ban", "粗": "cu", "糙": "cao", "金": "jin",
+    "属": "shu", "高": "gao", "法": "fa", "线": "xian", "光": "guang", "泽": "ze",
+    "平": "ping", "铺": "pu", "重": "chong", "复": "fu", "不": "bu", "透": "tou",
+    "混": "hun", "合": "he", "模": "mo", "糊": "hu", "基": "ji", "本": "ben", "参": "can",
+    "实": "shi", "性": "xing", "输": "shu", "出": "chu", "入": "ru", "种": "zhong",
+    "子": "zi", "扩": "kuo", "展": "zhan", "正": "zheng", "方": "fang", "非": "fei",
+    "宽": "kuan", "深": "shen", "厚": "hou", "长": "chang", "半": "ban", "径": "jing",
+    "圆": "yuan", "边": "bian", "缘": "yuan", "曲": "qu", "率": "lv", "斜": "xie",
+    "坡": "po", "倒": "dao", "噪": "zao", "波": "bo", "点": "dian", "变": "bian",
+    "扭": "niu", "扰": "rao", "动": "dong", "乱": "luan", "序": "xu", "梯": "ti",
+    "渐": "jian", "阈": "yu", "值": "zhi", "均": "jun", "衡": "heng", "全": "quan",
+    "局": "ju", "部": "bu", "整": "zheng", "体": "ti", "向": "xiang", "水": "shui",
+    "垂": "chui", "直": "zhi", "横": "heng", "纵": "zong", "纹": "wen", "理": "li",
+    "贴": "tie", "磨": "mo", "损": "sun", "划": "hua", "痕": "hen", "裂": "lie",
+    "缝": "feng", "脏": "zang", "污": "wu", "锈": "xiu", "尘": "chen", "清": "qing",
+    "漆": "qi", "发": "fa", "自": "zi", "换": "huan", "各": "ge", "异": "yi",
+    "阶": "jie", "泛": "fan", "洪": "hong", "填": "tian", "充": "chong", "块": "kuai",
+    "滑": "hua", "锐": "rui", "化": "hua", "浮": "fu", "雕": "diao", "挤": "ji",
+    "距": "ju", "离": "li", "环": "huan", "境": "jing", "闭": "bi", "塞": "sai",
+    "卡": "ka", "通": "tong", "木": "mu", "砖": "zhuan", "石": "shi", "皮": "pi",
+    "革": "ge", "雪": "xue", "开": "kai", "关": "guan", "启": "qi", "用": "yong",
+    "禁": "jin", "固": "gu", "定": "ding", "绝": "jue", "父": "fu", "级": "ji",
+    "预": "yu", "览": "lan", "显": "xian", "示": "shi", "辅": "fu", "助": "zhu",
+    "最": "zui", "上": "shang", "下": "xia", "左": "zuo", "右": "you", "顶": "ding",
+    "底": "di", "前": "qian", "后": "hou", "网": "wang", "格": "ge", "瓷": "ci",
+    "瓦": "wa", "片": "pian", "飞": "fei", "溅": "jian", "散": "san", "段": "duan",
+    "细": "xi", "胞": "bao", "晶": "jing", "单": "dan", "元": "yuan", "节": "jie",
+    "外": "wai", "内": "nei", "质": "zhi", "材": "cai", "感": "gan", "表": "biao",
+    "面": "mian", "切": "qie", "界": "jie", "密": "mi", "杂": "za", "抖": "dou",
+    "轴": "zhou", "心": "xin", "原": "yuan", "奇": "qi", "偶": "ou", "空": "kong",
+    "间": "jian", "彩": "cai", "柔": "rou", "软": "ruan", "硬": "ying", "笔": "bi",
+    "刷": "shua", "调": "tiao", "校": "jiao", "压": "ya", "涡": "wo", "畸": "ji",
+    "倾": "qing", "翻": "fan", "范": "fan", "围": "wei", "照": "zhao", "阴": "yin",
+    "影": "ying", "素": "su", "传": "chuan", "递": "di", "层": "ceng", "组": "zu",
+    "设": "she", "编": "bian", "号": "hao", "次": "ci", "目": "mu", "隙": "xi",
+    "凸": "tu", "凹": "ao", "倍": "bei", "剪": "jian", "裁": "cai",
 }
+
+_BASE_PHRASE_ALIASES: Dict[str, List[str]] = {k: list(v) for k, v in PHRASE_ALIASES.items()}
+_BASE_WORD_ALIASES: Dict[str, List[str]] = {k: list(v) for k, v in WORD_ALIASES.items()}
+_BASE_PINYIN_CHAR_MAP: Dict[str, str] = dict(_CN_PINYIN_CHAR_MAP)
+
+
+def get_custom_aliases_path() -> str:
+    return os.path.join(_PLUGIN_ROOT_DIR, CUSTOM_ALIASES_FILENAME)
+
+
+def ensure_custom_aliases_template() -> str:
+    """若用户自定义词典尚不存在，生成一份可直接编辑的中文模板文件。"""
+    path = get_custom_aliases_path()
+    if not os.path.exists(path):
+        template = {
+            "_说明": "在此添加你的专属中英同义词。保存后在搜索框右侧「▾ -> 重新加载自定义词典」即可热生效，升级插件不会被覆盖。",
+            "phrase_aliases": {
+                "custom edge wear": ["自定义边缘磨损", "边缘划痕"],
+            },
+            "word_aliases": {
+                "grunge": ["垃圾", "污渍", "做旧", "脏迹"],
+                "bevel": ["倒角", "斜角", "切角"],
+            },
+            "pinyin_chars": {},
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(template, f, ensure_ascii=False, indent=2)
+    return path
+
+
+def reload_dictionaries(custom_path: str | None = None) -> int:
+    """重置基础词典并合并用户自定义同义词表，返回成功合并的词条数。"""
+    PHRASE_ALIASES.clear()
+    for k, v in _BASE_PHRASE_ALIASES.items():
+        PHRASE_ALIASES[k] = list(v)
+
+    WORD_ALIASES.clear()
+    for k, v in _BASE_WORD_ALIASES.items():
+        WORD_ALIASES[k] = list(v)
+
+    _CN_PINYIN_CHAR_MAP.clear()
+    _CN_PINYIN_CHAR_MAP.update(_BASE_PINYIN_CHAR_MAP)
+
+    path = custom_path or get_custom_aliases_path()
+    if not os.path.exists(path):
+        return 0
+
+    added = 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return 0
+
+        for en_phrase, aliases in (data.get("phrase_aliases") or {}).items():
+            if not isinstance(en_phrase, str) or not isinstance(aliases, list):
+                continue
+            key = en_phrase.strip().lower()
+            vals = [str(a).strip() for a in aliases if str(a).strip()]
+            if key and vals:
+                merged = list(dict.fromkeys(PHRASE_ALIASES.get(key, []) + vals))
+                PHRASE_ALIASES[key] = merged
+                added += 1
+
+        for en_word, aliases in (data.get("word_aliases") or {}).items():
+            if not isinstance(en_word, str) or not isinstance(aliases, list):
+                continue
+            key = en_word.strip().lower()
+            vals = [str(a).strip() for a in aliases if str(a).strip()]
+            if key and vals:
+                merged = list(dict.fromkeys(WORD_ALIASES.get(key, []) + vals))
+                WORD_ALIASES[key] = merged
+                added += 1
+
+        for ch, syl in (data.get("pinyin_chars") or {}).items():
+            if isinstance(ch, str) and isinstance(syl, str) and len(ch.strip()) == 1 and syl.strip().isalpha():
+                _CN_PINYIN_CHAR_MAP[ch.strip()] = syl.strip().lower()
+                added += 1
+    except Exception:
+        return added
+    return added
 
 
 def build_reverse_cn_index() -> Dict[str, Set[str]]:
@@ -527,3 +619,17 @@ def cn_to_pinyin_initials(text: str) -> str:
         elif "a" <= ch.lower() <= "z" or ch.isdigit():
             out.append(ch.lower())
     return "".join(out)
+
+
+def cn_to_full_pinyin(text: str) -> str:
+    """提取字符串中的全拼串联串（仅当全部汉字均命中拼音表时返回完整全拼，否则忽略未知汉字）。"""
+    out: List[str] = []
+    for ch in text:
+        if ch in _CN_PINYIN_CHAR_MAP:
+            out.append(_CN_PINYIN_CHAR_MAP[ch])
+        elif "a" <= ch.lower() <= "z" or ch.isdigit():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+reload_dictionaries()
