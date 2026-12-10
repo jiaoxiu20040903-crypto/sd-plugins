@@ -2,5 +2,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.log
+user_data.json
+user_prefs.json
+custom_aliases.json
 .DS_Store
 Thumbs.db
